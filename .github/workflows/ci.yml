@@ -1,0 +1,28 @@
+name: ci
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26.8"
+      - name: Install journal headers
+        run: sudo apt-get update && sudo apt-get install -y libsystemd-dev
+      - name: Format
+        run: test -z "$(gofmt -l .)"
+      - name: Vet
+        run: go vet ./...
+      - name: Test
+        run: go test ./...
+      - name: Race
+        run: go test -race ./...
+      - name: Build amd64
+        run: CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -o /tmp/logdetective-agent ./cmd/logdetective-agent
+      - name: Build arm64 without journal CGO
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/logdetective-agent-arm64 ./cmd/logdetective-agent

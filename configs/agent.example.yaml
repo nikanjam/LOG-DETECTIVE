@@ -1,0 +1,44 @@
+agent:
+  data_dir: /var/lib/logdetective
+  config_dir: /etc/logdetective
+  log_level: info
+  hostname: ""
+
+collection:
+  discovery_interval: 30s
+  reconcile_interval: 2s
+  max_concurrent_sources: 32
+  max_open_files: 256
+  max_record_bytes: 1048576
+  read_buffer_bytes: 65536
+  max_read_bytes_per_cycle: 1048576
+  tail_from_end_min_bytes: 1048576
+  allow_roots:
+    - /var/log
+    - /etc/nginx
+  manual_paths: []
+  nginx_config: /etc/nginx/nginx.conf
+  journal_enabled: true
+
+buffer:
+  max_size_bytes: 536870912
+  warn_size_bytes: 402653184
+  min_free_disk_bytes: 1073741824
+  segment_max_bytes: 67108864
+  fsync_interval: 500ms
+  delivered_grace: 5m
+
+sender:
+  endpoint: https://127.0.0.1:8443/v1/ingest/batches
+  batch_size: 500
+  batch_max_bytes: 4194304
+  flush_interval: 1s
+  timeout: 15s
+  retry_max_interval: 60s
+  ca_file: ""
+  cert_file: ""
+  key_file: ""
+  insecure_skip_verify: false
+
+health:
+  listen: 127.0.0.1:9108
