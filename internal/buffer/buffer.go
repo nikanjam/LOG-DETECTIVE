@@ -9,6 +9,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"sync"
 	"time"
 
@@ -21,9 +22,11 @@ var (
 	ErrFull     = errors.New("buffer is full")
 	ErrDiskLow  = errors.New("free disk is below minimum")
 	ErrCorrupt  = errors.New("segment is corrupt")
+	ErrGap      = errors.New("undelivered sequence gap")
 	crcTable    = crc32.MakeTable(crc32.Castagnoli)
 	headerMagic = [8]byte{'L', 'D', 'S', 'E', 'G', '1', '\n', '\n'}
 	recordMagic = uint32(0x4C445231)
+	maxPayload  = uint32(16 << 20)
 )
 
 const headerSize = 32
@@ -38,19 +41,21 @@ type Options struct {
 }
 
 type Buffer struct {
-	opts    Options
-	store   *state.Store
-	mu      sync.Mutex
-	file    *os.File
-	segID   int64
-	segPath string
-	minSeq  uint64
-	maxSeq  uint64
-	bytes   int64
-	nextSeq uint64
-	durable uint64
-	dirty   bool
-	corrupt bool
+	opts       Options
+	store      *state.Store
+	mu         sync.Mutex
+	file       *os.File
+	segID      int64
+	segPath    string
+	minSeq     uint64
+	maxSeq     uint64
+	bytes      int64
+	nextSeq    uint64
+	durable    uint64
+	dirty      bool
+	corrupt    bool
+	corruptErr error
+	indexes    map[string]map[uint64]int64
 }
 
 type Stats struct {
@@ -62,13 +67,14 @@ type Stats struct {
 	Corrupt      bool
 	Warn         bool
 	Full         bool
+	Detail       string
 }
 
 func Open(store *state.Store, opts Options) (*Buffer, error) {
 	if err := os.MkdirAll(opts.Dir, 0o750); err != nil {
 		return nil, err
 	}
-	b := &Buffer{opts: opts, store: store, nextSeq: 1}
+	b := &Buffer{opts: opts, store: store, nextSeq: 1, indexes: map[string]map[uint64]int64{}}
 	if err := b.recover(); err != nil {
 		return nil, err
 	}
@@ -89,9 +95,18 @@ func (b *Buffer) Close() error {
 	return nil
 }
 
+func (b *Buffer) Corrupt() bool {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return b.corrupt
+}
+
 func (b *Buffer) Append(events []protocol.Event) ([]protocol.Event, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.corrupt {
+		return nil, b.corruptError()
+	}
 	if len(events) == 0 {
 		return nil, nil
 	}
@@ -120,6 +135,9 @@ func (b *Buffer) Append(events []protocol.Event) ([]protocol.Event, error) {
 		payload, err := json.Marshal(ev)
 		if err != nil {
 			return nil, err
+		}
+		if uint32(len(payload)) > maxPayload {
+			return nil, fmt.Errorf("record exceeds maximum payload")
 		}
 		if err := writeRecord(b.file, payload); err != nil {
 			return nil, err
@@ -155,31 +173,21 @@ func (b *Buffer) DurableSeq() uint64 {
 func (b *Buffer) ReadRange(from, to uint64) ([]protocol.Event, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	segs, err := b.store.ListSegments()
-	if err != nil {
-		return nil, err
+	if from == 0 || to < from {
+		return nil, fmt.Errorf("invalid sequence range %d-%d", from, to)
 	}
-	var out []protocol.Event
-	for _, seg := range segs {
-		if seg.State == "corrupt" || seg.MaxSeq < from || (seg.MinSeq > to && seg.MaxSeq > 0) {
-			continue
-		}
-		events, err := readSegment(seg.Path)
-		if err != nil {
-			return nil, err
-		}
-		for _, ev := range events {
-			if ev.Sequence >= from && ev.Sequence <= to && ev.Sequence <= b.durable {
-				out = append(out, ev)
-			}
-		}
+	if b.corrupt {
+		return nil, b.corruptError()
 	}
-	return out, nil
+	return b.readRangeLocked(from, to)
 }
 
 func (b *Buffer) MarkDelivered(through uint64) error {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	if b.corrupt {
+		return b.corruptError()
+	}
 	current, err := b.store.DeliveredThrough()
 	if err != nil {
 		return err
@@ -189,6 +197,11 @@ func (b *Buffer) MarkDelivered(through uint64) error {
 	}
 	if through > b.durable {
 		return fmt.Errorf("cannot mark undelivered sequence %d beyond durable %d", through, b.durable)
+	}
+	if through > current {
+		if _, err := b.readRangeLocked(current+1, through); err != nil {
+			return err
+		}
 	}
 	if err := b.store.SetDeliveredThrough(through); err != nil {
 		return err
@@ -208,8 +221,12 @@ func (b *Buffer) Stats() (Stats, error) {
 		return Stats{}, err
 	}
 	var oldest time.Duration
-	if b.durable > delivered {
-		events, err := b.readOneLocked(delivered + 1)
+	detail := ""
+	if b.corruptErr != nil {
+		detail = b.corruptErr.Error()
+	}
+	if !b.corrupt && b.durable > delivered {
+		events, err := b.readRangeLocked(delivered+1, delivered+1)
 		if err == nil && len(events) == 1 && !events[0].ObservedAt.IsZero() {
 			oldest = time.Since(events[0].ObservedAt)
 		}
@@ -227,24 +244,33 @@ func (b *Buffer) Stats() (Stats, error) {
 		Corrupt:      b.corrupt,
 		Warn:         size >= b.opts.WarnSizeBytes,
 		Full:         size >= b.opts.MaxSizeBytes,
+		Detail:       detail,
 	}, nil
 }
 
 func (b *Buffer) recover() error {
+	delivered, err := b.store.DeliveredThrough()
+	if err != nil {
+		return err
+	}
 	segs, err := b.store.ListSegments()
 	if err != nil {
 		return err
 	}
 	known := map[string]state.Segment{}
+	catalogByID := map[int64]state.Segment{}
 	for _, seg := range segs {
 		known[seg.Path] = seg
+		catalogByID[seg.ID] = seg
 	}
 	entries, err := os.ReadDir(b.opts.Dir)
 	if err != nil {
 		return err
 	}
+	seen := map[int64]bool{}
 	var maxSeq uint64
 	var maxID int64
+	var scanned []state.Segment
 	for _, entry := range entries {
 		if entry.IsDir() {
 			continue
@@ -254,13 +280,14 @@ func (b *Buffer) recover() error {
 		if !ok {
 			continue
 		}
+		seen[id] = true
 		if id > maxID {
 			maxID = id
 		}
-		minSeq, lastSeq, size, err := scanAndRepair(path)
-		if err != nil {
-			b.corrupt = true
-			_ = b.store.UpsertSegment(state.Segment{ID: id, Path: path, State: "corrupt", Bytes: size})
+		minSeq, lastSeq, size, scanErr := scanAndRepair(path)
+		if scanErr != nil {
+			b.markCorrupt(fmt.Errorf("%w: %s: %v", ErrCorrupt, path, scanErr))
+			_ = b.store.UpsertSegment(state.Segment{ID: id, Path: path, MinSeq: minSeq, MaxSeq: lastSeq, State: "corrupt", Bytes: size})
 			continue
 		}
 		stateName := "sealed"
@@ -270,11 +297,24 @@ func (b *Buffer) recover() error {
 		if lastSeq > maxSeq {
 			maxSeq = lastSeq
 		}
-		if err := b.store.UpsertSegment(state.Segment{
-			ID: id, Path: path, MinSeq: minSeq, MaxSeq: lastSeq, Bytes: size, State: stateName,
-		}); err != nil {
+		seg := state.Segment{ID: id, Path: path, MinSeq: minSeq, MaxSeq: lastSeq, Bytes: size, State: stateName}
+		if err := b.store.UpsertSegment(seg); err != nil {
 			return err
 		}
+		scanned = append(scanned, seg)
+	}
+	for _, seg := range segs {
+		if seen[seg.ID] {
+			continue
+		}
+		if seg.MaxSeq > delivered {
+			b.markCorrupt(fmt.Errorf("%w: catalog segment %d is missing from disk", ErrCorrupt, seg.ID))
+			seg.State = "corrupt"
+			_ = b.store.UpsertSegment(seg)
+		}
+	}
+	if err := b.verifyContinuity(scanned, delivered); err != nil {
+		b.markCorrupt(err)
 	}
 	b.nextSeq = maxSeq + 1
 	if b.nextSeq == 0 {
@@ -283,6 +323,80 @@ func (b *Buffer) recover() error {
 	b.durable = maxSeq
 	b.segID = maxID
 	return nil
+}
+
+func (b *Buffer) verifyContinuity(segs []state.Segment, delivered uint64) error {
+	sort.Slice(segs, func(i, j int) bool { return segs[i].ID < segs[j].ID })
+	var prevMax uint64
+	var expectID int64
+	for i, seg := range segs {
+		if i > 0 && seg.ID != expectID+1 && seg.MaxSeq > delivered {
+			return fmt.Errorf("%w: unexpected segment gap between %d and %d", ErrGap, expectID, seg.ID)
+		}
+		expectID = seg.ID
+		if seg.MaxSeq == 0 {
+			continue
+		}
+		if seg.MinSeq == 0 || seg.MaxSeq < seg.MinSeq {
+			return fmt.Errorf("%w: invalid sequence range in segment %d", ErrCorrupt, seg.ID)
+		}
+		if prevMax > 0 && seg.MinSeq <= prevMax {
+			return fmt.Errorf("%w: sequence reuse at %d", ErrCorrupt, seg.MinSeq)
+		}
+		if prevMax > 0 && seg.MinSeq != prevMax+1 && seg.MaxSeq > delivered {
+			return fmt.Errorf("%w: missing sequence %d before segment %d", ErrGap, prevMax+1, seg.ID)
+		}
+		prevMax = seg.MaxSeq
+	}
+	if prevMax > 0 && delivered > prevMax {
+		return fmt.Errorf("%w: delivered_through %d is beyond durable %d", ErrCorrupt, delivered, prevMax)
+	}
+	return nil
+}
+
+func (b *Buffer) readRangeLocked(from, to uint64) ([]protocol.Event, error) {
+	if to > b.durable {
+		to = b.durable
+	}
+	if from > to {
+		return nil, nil
+	}
+	segs, err := b.store.ListSegments()
+	if err != nil {
+		return nil, err
+	}
+	sort.Slice(segs, func(i, j int) bool { return segs[i].ID < segs[j].ID })
+	var out []protocol.Event
+	expect := from
+	for _, seg := range segs {
+		if seg.MaxSeq < from || (seg.MinSeq > to && seg.MaxSeq > 0) {
+			continue
+		}
+		if seg.State == "corrupt" {
+			return nil, fmt.Errorf("%w: segment %d is corrupt; delivery stopped before sequence %d", ErrCorrupt, seg.ID, expect)
+		}
+		if _, err := os.Stat(seg.Path); err != nil {
+			return nil, fmt.Errorf("%w: segment %d is missing: %v", ErrCorrupt, seg.ID, err)
+		}
+		events, err := b.readIndexedLocked(seg.Path, expect, to)
+		if err != nil {
+			return nil, fmt.Errorf("%w: segment %d: %v", ErrCorrupt, seg.ID, err)
+		}
+		for _, ev := range events {
+			if ev.Sequence != expect {
+				return nil, fmt.Errorf("%w: expected sequence %d, found %d", ErrGap, expect, ev.Sequence)
+			}
+			out = append(out, ev)
+			expect++
+		}
+		if expect > to {
+			break
+		}
+	}
+	if expect != to+1 {
+		return nil, fmt.Errorf("%w: range %d-%d ended at %d", ErrGap, from, to, expect-1)
+	}
+	return out, nil
 }
 
 func (b *Buffer) ensureCapacityLocked(need int64) error {
@@ -315,6 +429,10 @@ func (b *Buffer) openNewLocked() error {
 		return err
 	}
 	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		return err
+	}
+	if err := syncDir(b.opts.Dir); err != nil {
 		_ = f.Close()
 		return err
 	}
@@ -351,6 +469,9 @@ func (b *Buffer) sealLocked() error {
 		return err
 	}
 	b.file = nil
+	if err := syncDir(b.opts.Dir); err != nil {
+		return err
+	}
 	return b.persistCatalogLocked("sealed")
 }
 
@@ -364,6 +485,9 @@ func (b *Buffer) persistCatalogLocked(stateName string) error {
 }
 
 func (b *Buffer) cleanupLocked() error {
+	if b.corrupt {
+		return b.corruptError()
+	}
 	delivered, err := b.store.DeliveredThrough()
 	if err != nil {
 		return err
@@ -380,11 +504,16 @@ func (b *Buffer) cleanupLocked() error {
 		if b.opts.DeliveredGrace > 0 && now.Sub(seg.UpdatedAt) < b.opts.DeliveredGrace {
 			if seg.State != "delivered" {
 				seg.State = "delivered"
-				_ = b.store.UpsertSegment(seg)
+				if err := b.store.UpsertSegment(seg); err != nil {
+					return err
+				}
 			}
 			continue
 		}
 		if err := os.Remove(seg.Path); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		if err := syncDir(b.opts.Dir); err != nil {
 			return err
 		}
 		if err := b.store.DeleteSegment(seg.ID); err != nil {
@@ -409,26 +538,18 @@ func (b *Buffer) sizeLocked() (int64, error) {
 	return total, nil
 }
 
-func (b *Buffer) readOneLocked(seq uint64) ([]protocol.Event, error) {
-	segs, err := b.store.ListSegments()
-	if err != nil {
-		return nil, err
+func (b *Buffer) markCorrupt(err error) {
+	b.corrupt = true
+	if b.corruptErr == nil {
+		b.corruptErr = err
 	}
-	for _, seg := range segs {
-		if seq < seg.MinSeq || seq > seg.MaxSeq {
-			continue
-		}
-		events, err := readSegment(seg.Path)
-		if err != nil {
-			return nil, err
-		}
-		for _, ev := range events {
-			if ev.Sequence == seq {
-				return []protocol.Event{ev}, nil
-			}
-		}
+}
+
+func (b *Buffer) corruptError() error {
+	if b.corruptErr != nil {
+		return b.corruptErr
 	}
-	return nil, os.ErrNotExist
+	return ErrCorrupt
 }
 
 func writeHeader(f *os.File, id int64) error {
@@ -470,32 +591,47 @@ func scanAndRepair(path string) (uint64, uint64, int64, error) {
 	good := int64(headerSize)
 	for {
 		var rh [12]byte
-		_, err := io.ReadFull(f, rh[:])
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
+		nread, err := io.ReadFull(f, rh[:])
+		if errors.Is(err, io.EOF) {
+			break
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			// Torn header at the tail can be truncated. Bytes already validated stay.
 			break
 		}
 		if err != nil {
-			return 0, 0, good, err
+			return minSeq, maxSeq, good, err
 		}
+		_ = nread
 		if binary.LittleEndian.Uint32(rh[0:4]) != recordMagic {
 			return minSeq, maxSeq, good, ErrCorrupt
 		}
 		n := binary.LittleEndian.Uint32(rh[4:8])
 		want := binary.LittleEndian.Uint32(rh[8:12])
+		if n == 0 || n > maxPayload {
+			return minSeq, maxSeq, good, fmt.Errorf("%w: invalid record length %d", ErrCorrupt, n)
+		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(f, payload); err != nil {
+			// Incomplete payload at EOF is a torn tail.
 			break
 		}
 		if crc32.Checksum(payload, crcTable) != want {
-			// A bad CRC at the tail is treated as a torn write. A bad CRC earlier
-			// is detected because later records would also fail to parse cleanly
-			// only if we stop here; middle corruption is reported by the caller
-			// when the file cannot be fully consumed after this point.
+			var extra [1]byte
+			if _, peekErr := f.Read(extra[:]); peekErr == nil {
+				return minSeq, maxSeq, good, fmt.Errorf("%w: crc mismatch before later bytes", ErrCorrupt)
+			}
 			break
 		}
 		var ev protocol.Event
 		if err := json.Unmarshal(payload, &ev); err != nil {
-			break
+			return minSeq, maxSeq, good, fmt.Errorf("%w: invalid record json", ErrCorrupt)
+		}
+		if ev.Sequence == 0 {
+			return minSeq, maxSeq, good, fmt.Errorf("%w: record missing sequence", ErrCorrupt)
+		}
+		if maxSeq > 0 && ev.Sequence != maxSeq+1 {
+			return minSeq, maxSeq, good, fmt.Errorf("%w: sequence %d follows %d", ErrCorrupt, ev.Sequence, maxSeq)
 		}
 		if minSeq == 0 {
 			minSeq = ev.Sequence
@@ -508,14 +644,40 @@ func scanAndRepair(path string) (uint64, uint64, int64, error) {
 		return minSeq, maxSeq, good, err
 	}
 	if info.Size() != good {
+		// Only a torn tail may be truncated. Middle corruption returns earlier
+		// without changing the file.
 		if err := f.Truncate(good); err != nil {
+			return minSeq, maxSeq, good, err
+		}
+		if err := f.Sync(); err != nil {
 			return minSeq, maxSeq, good, err
 		}
 	}
 	return minSeq, maxSeq, good, nil
 }
 
-func readSegment(path string) ([]protocol.Event, error) {
+func (b *Buffer) readIndexedLocked(path string, from, to uint64) ([]protocol.Event, error) {
+	index := b.indexes[path]
+	if index == nil {
+		index = map[uint64]int64{}
+		b.indexes[path] = index
+	}
+	if _, ok := index[from]; !ok {
+		built, err := buildIndex(path)
+		if err != nil {
+			return nil, err
+		}
+		b.indexes[path] = built
+		index = built
+	}
+	start, ok := index[from]
+	if !ok {
+		return nil, fmt.Errorf("%w: sequence %d is not indexed in %s", ErrGap, from, path)
+	}
+	return readSegmentFrom(path, start, from, to)
+}
+
+func buildIndex(path string) (map[uint64]int64, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return nil, err
@@ -524,30 +686,153 @@ func readSegment(path string) ([]protocol.Event, error) {
 	if _, err := f.Seek(headerSize, io.SeekStart); err != nil {
 		return nil, err
 	}
-	var out []protocol.Event
+	index := map[uint64]int64{}
+	var prev uint64
 	for {
+		offset, err := f.Seek(0, io.SeekCurrent)
+		if err != nil {
+			return nil, err
+		}
 		var rh [12]byte
-		_, err := io.ReadFull(f, rh[:])
-		if errors.Is(err, io.EOF) || errors.Is(err, io.ErrUnexpectedEOF) {
-			return out, nil
+		_, err = io.ReadFull(f, rh[:])
+		if errors.Is(err, io.EOF) {
+			return index, nil
 		}
 		if err != nil {
 			return nil, err
 		}
 		n := binary.LittleEndian.Uint32(rh[4:8])
-		want := binary.LittleEndian.Uint32(rh[8:12])
+		if n == 0 || n > maxPayload {
+			return nil, fmt.Errorf("%w: invalid record length %d", ErrCorrupt, n)
+		}
 		payload := make([]byte, n)
 		if _, err := io.ReadFull(f, payload); err != nil {
-			return out, nil
+			return nil, fmt.Errorf("%w: incomplete record payload", ErrCorrupt)
 		}
-		if crc32.Checksum(payload, crcTable) != want {
-			return out, ErrCorrupt
+		if crc32.Checksum(payload, crcTable) != binary.LittleEndian.Uint32(rh[8:12]) {
+			return nil, ErrCorrupt
 		}
 		var ev protocol.Event
 		if err := json.Unmarshal(payload, &ev); err != nil {
 			return nil, err
 		}
+		if prev > 0 && ev.Sequence != prev+1 {
+			return nil, fmt.Errorf("%w: sequence %d follows %d", ErrCorrupt, ev.Sequence, prev)
+		}
+		prev = ev.Sequence
+		index[ev.Sequence] = offset
+	}
+}
+
+func readSegment(path string) ([]protocol.Event, error) {
+	return readSegmentRange(path, 0, ^uint64(0))
+}
+
+func readSegmentFrom(path string, offset int64, from, to uint64) ([]protocol.Event, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if _, err := f.Seek(offset, io.SeekStart); err != nil {
+		return nil, err
+	}
+	var out []protocol.Event
+	expect := from
+	for expect <= to {
+		var rh [12]byte
+		_, err := io.ReadFull(f, rh[:])
+		if err != nil {
+			return nil, err
+		}
+		if binary.LittleEndian.Uint32(rh[0:4]) != recordMagic {
+			return nil, fmt.Errorf("%w: bad record magic", ErrCorrupt)
+		}
+		n := binary.LittleEndian.Uint32(rh[4:8])
+		want := binary.LittleEndian.Uint32(rh[8:12])
+		if n == 0 || n > maxPayload {
+			return nil, fmt.Errorf("%w: invalid record length %d", ErrCorrupt, n)
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(f, payload); err != nil {
+			return nil, fmt.Errorf("%w: incomplete record payload", ErrCorrupt)
+		}
+		if crc32.Checksum(payload, crcTable) != want {
+			return nil, ErrCorrupt
+		}
+		var ev protocol.Event
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			return nil, err
+		}
+		if ev.Sequence != expect {
+			return nil, fmt.Errorf("%w: expected sequence %d, found %d", ErrGap, expect, ev.Sequence)
+		}
 		out = append(out, ev)
+		expect++
+	}
+	return out, nil
+}
+
+func readSegmentRange(path string, from, to uint64) ([]protocol.Event, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	var hdr [headerSize]byte
+	if _, err := io.ReadFull(f, hdr[:]); err != nil {
+		return nil, err
+	}
+	if string(hdr[0:8]) != string(headerMagic[:]) {
+		return nil, ErrCorrupt
+	}
+	var out []protocol.Event
+	var prev uint64
+	for {
+		var rh [12]byte
+		_, err := io.ReadFull(f, rh[:])
+		if errors.Is(err, io.EOF) {
+			return out, nil
+		}
+		if errors.Is(err, io.ErrUnexpectedEOF) {
+			return nil, fmt.Errorf("%w: incomplete record header", ErrCorrupt)
+		}
+		if err != nil {
+			return nil, err
+		}
+		if binary.LittleEndian.Uint32(rh[0:4]) != recordMagic {
+			return nil, fmt.Errorf("%w: bad record magic", ErrCorrupt)
+		}
+		n := binary.LittleEndian.Uint32(rh[4:8])
+		want := binary.LittleEndian.Uint32(rh[8:12])
+		if n == 0 || n > maxPayload {
+			return nil, fmt.Errorf("%w: invalid record length %d", ErrCorrupt, n)
+		}
+		payload := make([]byte, n)
+		if _, err := io.ReadFull(f, payload); err != nil {
+			return nil, fmt.Errorf("%w: incomplete record payload", ErrCorrupt)
+		}
+		if crc32.Checksum(payload, crcTable) != want {
+			return nil, ErrCorrupt
+		}
+		var ev protocol.Event
+		if err := json.Unmarshal(payload, &ev); err != nil {
+			return nil, err
+		}
+		if prev > 0 && ev.Sequence != prev+1 {
+			return nil, fmt.Errorf("%w: sequence %d follows %d", ErrCorrupt, ev.Sequence, prev)
+		}
+		prev = ev.Sequence
+		if ev.Sequence < from {
+			continue
+		}
+		if ev.Sequence > to {
+			return out, nil
+		}
+		out = append(out, ev)
+		if ev.Sequence == to {
+			return out, nil
+		}
 	}
 }
 
@@ -571,4 +856,13 @@ func freeBytes(path string) (uint64, error) {
 		return 0, err
 	}
 	return st.Bavail * uint64(st.Bsize), nil
+}
+
+func syncDir(dir string) error {
+	f, err := os.Open(dir)
+	if err != nil {
+		return err
+	}
+	defer f.Close()
+	return f.Sync()
 }

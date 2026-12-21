@@ -1,6 +1,6 @@
 # ADR 0008: File identity beyond path and inode
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-19
 
 ## Context

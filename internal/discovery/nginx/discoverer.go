@@ -31,9 +31,22 @@ func (d Discoverer) Detect(ctx context.Context, facts discovery.HostFacts) ([]di
 			ConfigSource: configPath, AccessStatus: accessStatus(err), Detail: err.Error(),
 		}}, err
 	}
-	refs, err := ParseFile(configPath)
-	if err != nil {
-		return nil, err
+	var refs []LogRef
+	if dump, dumpErr := DumpEffectiveConfig(ctx); dumpErr == nil {
+		parsed, parseErr := ParseBytes(dump.Stdout, dump.Path+" -T", filepath.Dir(configPath))
+		if parseErr == nil {
+			refs = parsed
+		}
+	}
+	if refs == nil {
+		parsed, err := ParseFile(configPath)
+		if err != nil {
+			return []discovery.Candidate{{
+				SourceType: "file", Service: "nginx", DetectionMethod: "config",
+				ConfigSource: configPath, AccessStatus: accessStatus(err), Detail: err.Error(),
+			}}, err
+		}
+		refs = parsed
 	}
 	seen := map[string]bool{}
 	var out []discovery.Candidate

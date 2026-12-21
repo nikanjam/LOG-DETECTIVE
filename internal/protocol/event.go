@@ -22,6 +22,7 @@ type Event struct {
 	BootID           string            `json:"boot_id"`
 	Service          string            `json:"service"`
 	SourceType       string            `json:"source_type"`
+	Timestamp        time.Time         `json:"timestamp,omitempty"`
 	ObservedAt       time.Time         `json:"observed_at"`
 	Severity         string            `json:"severity,omitempty"`
 	Message          string            `json:"message"`

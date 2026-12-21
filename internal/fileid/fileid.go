@@ -22,7 +22,16 @@ func Stat(path string) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	return FromInfo(path, info)
+	id, err := identityFromInfo(path, info)
+	if err != nil {
+		return Identity{}, err
+	}
+	fp, err := FingerprintPath(path, info.Size())
+	if err != nil && !os.IsNotExist(err) {
+		return Identity{}, err
+	}
+	id.Fingerprint = fp
+	return id, nil
 }
 
 func FromFile(path string, f *os.File) (Identity, error) {
@@ -30,35 +39,45 @@ func FromFile(path string, f *os.File) (Identity, error) {
 	if err != nil {
 		return Identity{}, err
 	}
-	return FromInfo(path, info)
+	id, err := identityFromInfo(path, info)
+	if err != nil {
+		return Identity{}, err
+	}
+	fp, err := FingerprintFile(f, info.Size())
+	if err != nil {
+		return Identity{}, err
+	}
+	id.Fingerprint = fp
+	return id, nil
 }
 
-func FromInfo(path string, info os.FileInfo) (Identity, error) {
+func identityFromInfo(path string, info os.FileInfo) (Identity, error) {
 	st, ok := info.Sys().(*syscall.Stat_t)
 	if !ok {
 		return Identity{}, fmt.Errorf("stat data unavailable for %s", path)
 	}
-	fp, err := Fingerprint(path, info.Size())
-	if err != nil && !os.IsNotExist(err) {
-		return Identity{}, err
-	}
 	return Identity{
-		Path:        path,
-		Device:      uint64(st.Dev),
-		Inode:       st.Ino,
-		Size:        info.Size(),
-		Fingerprint: fp,
+		Path:   path,
+		Device: uint64(st.Dev),
+		Inode:  st.Ino,
+		Size:   info.Size(),
 	}, nil
 }
 
-func Fingerprint(path string, size int64) (string, error) {
+func FingerprintPath(path string, size int64) (string, error) {
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
 	}
 	defer f.Close()
-	// Fingerprint the first complete line when present. A growing short file
-	// must not change identity merely because more bytes were appended.
+	return FingerprintFile(f, size)
+}
+
+// FingerprintFile hashes the first complete line from the already opened descriptor.
+func FingerprintFile(f *os.File, size int64) (string, error) {
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return "", err
+	}
 	buf := make([]byte, 4096)
 	n, err := f.Read(buf)
 	if err != nil && err != io.EOF {

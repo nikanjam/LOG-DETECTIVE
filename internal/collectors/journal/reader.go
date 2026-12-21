@@ -20,6 +20,8 @@ type Entry struct {
 type Reader interface {
 	Open() error
 	SeekCursor(cursor string) error
+	SeekTail() error
+	TestCursor(cursor string) (bool, error)
 	Next() (bool, error)
 	Current() (Entry, error)
 	Wait(timeout time.Duration) error
@@ -46,11 +48,17 @@ func NewCollector(reader Reader, agentID, sourceID, hostname, bootID string) *Co
 
 func (c *Collector) Restore(cursor string) { c.cursor = cursor }
 
+func (c *Collector) Cursor() string { return c.cursor }
+
 func (c *Collector) Start() (gap bool, err error) {
 	if err := c.reader.Open(); err != nil {
 		return false, err
 	}
 	if c.cursor == "" {
+		// First start tails the journal. Historical entries are not replayed.
+		if err := c.reader.SeekTail(); err != nil {
+			return false, err
+		}
 		return false, nil
 	}
 	if err := c.reader.SeekCursor(c.cursor); err != nil {
@@ -63,14 +71,12 @@ func (c *Collector) Start() (gap bool, err error) {
 	if !ok {
 		return false, nil
 	}
-	entry, err := c.reader.Current()
+	matched, err := c.reader.TestCursor(c.cursor)
 	if err != nil {
 		return false, err
 	}
-	if entry.Cursor != c.cursor {
-		// Cursor strings are opaque and not unique. A mismatch after seek means
-		// the saved entry is gone and the API landed on the nearest entry.
-		// That nearest entry has not been collected yet.
+	if !matched {
+		// The saved entry is gone. The nearest entry has not been collected yet.
 		c.emitCurrent = true
 		return true, nil
 	}
@@ -118,6 +124,15 @@ func (c *Collector) event(entry Entry) protocol.Event {
 	} else if entry.Unit != "" {
 		service = entry.Unit
 	}
+	observed := time.Now().UTC()
+	sourceTime := entry.Realtime.UTC()
+	if sourceTime.IsZero() {
+		sourceTime = observed
+	}
+	boot := entry.BootID
+	if boot == "" {
+		boot = c.bootID
+	}
 	return protocol.Event{
 		EventID:          protocol.EventID(c.agentID, c.sourceID, 1, entry.Cursor, raw),
 		SchemaVersion:    protocol.SchemaVersion,
@@ -125,10 +140,11 @@ func (c *Collector) event(entry Entry) protocol.Event {
 		SourceID:         c.sourceID,
 		SourceGeneration: 1,
 		Hostname:         c.hostname,
-		BootID:           entry.BootID,
+		BootID:           boot,
 		Service:          service,
 		SourceType:       "journal",
-		ObservedAt:       time.Now().UTC(),
+		Timestamp:        sourceTime,
+		ObservedAt:       observed,
 		Severity:         entry.Priority,
 		Message:          raw,
 		RawMessage:       raw,

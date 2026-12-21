@@ -1,6 +1,6 @@
 # ADR 0005: systemd Journal API for system logs
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-19
 
 ## Context

@@ -10,7 +10,7 @@ import (
 	_ "modernc.org/sqlite"
 )
 
-const schemaVersion = 1
+const schemaVersion = 2
 
 type Store struct {
 	db *sql.DB
@@ -41,6 +41,7 @@ type Checkpoint struct {
 	PartialBytes  int
 	JournalCursor string
 	Bootstrap     string
+	State         string
 	UpdatedAt     time.Time
 }
 
@@ -127,6 +128,20 @@ CREATE TABLE IF NOT EXISTS segments (
   state TEXT NOT NULL,
   created_at TEXT NOT NULL,
   updated_at TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS generation_checkpoints (
+  source_id TEXT NOT NULL,
+  generation INTEGER NOT NULL,
+  path TEXT NOT NULL DEFAULT '',
+  device INTEGER NOT NULL DEFAULT 0,
+  inode INTEGER NOT NULL DEFAULT 0,
+  fingerprint TEXT NOT NULL DEFAULT '',
+  offset INTEGER NOT NULL DEFAULT 0,
+  partial_bytes INTEGER NOT NULL DEFAULT 0,
+  bootstrap TEXT NOT NULL DEFAULT '',
+  state TEXT NOT NULL,
+  updated_at TEXT NOT NULL,
+  PRIMARY KEY (source_id, generation)
 );
 CREATE TABLE IF NOT EXISTS batches (
   id TEXT PRIMARY KEY,
@@ -234,6 +249,52 @@ func (s *Store) Checkpoint(sourceID string) (Checkpoint, bool, error) {
 	}
 	cp.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
 	return cp, true, nil
+}
+
+func (s *Store) SaveGeneration(cp Checkpoint) error {
+	cp.UpdatedAt = time.Now().UTC()
+	if cp.State == "" {
+		cp.State = "active"
+	}
+	_, err := s.db.Exec(`
+INSERT INTO generation_checkpoints(source_id, generation, path, device, inode, fingerprint, offset, partial_bytes, bootstrap, state, updated_at)
+VALUES(?,?,?,?,?,?,?,?,?,?,?)
+ON CONFLICT(source_id, generation) DO UPDATE SET
+  path=excluded.path,
+  device=excluded.device,
+  inode=excluded.inode,
+  fingerprint=excluded.fingerprint,
+  offset=excluded.offset,
+  partial_bytes=excluded.partial_bytes,
+  bootstrap=excluded.bootstrap,
+  state=excluded.state,
+  updated_at=excluded.updated_at
+`, cp.SourceID, cp.Generation, cp.Path, cp.Device, cp.Inode, cp.Fingerprint, cp.Offset, cp.PartialBytes, cp.Bootstrap, cp.State, cp.UpdatedAt.Format(time.RFC3339Nano))
+	return err
+}
+
+func (s *Store) ListGenerations(sourceID string) ([]Checkpoint, error) {
+	rows, err := s.db.Query(`SELECT source_id, generation, path, device, inode, fingerprint, offset, partial_bytes, bootstrap, state, updated_at FROM generation_checkpoints WHERE source_id=? ORDER BY generation`, sourceID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Checkpoint
+	for rows.Next() {
+		var cp Checkpoint
+		var updated string
+		if err := rows.Scan(&cp.SourceID, &cp.Generation, &cp.Path, &cp.Device, &cp.Inode, &cp.Fingerprint, &cp.Offset, &cp.PartialBytes, &cp.Bootstrap, &cp.State, &updated); err != nil {
+			return nil, err
+		}
+		cp.UpdatedAt, _ = time.Parse(time.RFC3339Nano, updated)
+		out = append(out, cp)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) DeleteGeneration(sourceID string, generation int64) error {
+	_, err := s.db.Exec(`DELETE FROM generation_checkpoints WHERE source_id=? AND generation=?`, sourceID, generation)
+	return err
 }
 
 func (s *Store) UpsertSegment(seg Segment) error {

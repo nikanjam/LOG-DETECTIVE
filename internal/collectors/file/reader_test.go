@@ -60,9 +60,9 @@ func TestRenameKeepsOpenDescriptor(t *testing.T) {
 	if _, err := f.WriteString("before\n"); err != nil {
 		t.Fatal(err)
 	}
-	r := NewReader(Source{ID: "src", Path: path, Service: "app"}, opts())
-	defer r.Close()
-	res, err := r.ReadAvailable()
+	m := NewManager(Source{ID: "src", Path: path, Service: "app"}, opts())
+	defer m.Close()
+	res, err := m.ReadAvailable()
 	if err != nil || len(res.Events) != 1 {
 		t.Fatalf("initial read: %v %+v", err, res.Events)
 	}
@@ -76,14 +76,18 @@ func TestRenameKeepsOpenDescriptor(t *testing.T) {
 		t.Fatal(err)
 	}
 	_ = f.Close()
-	res, err = r.ReadAvailable()
-	if err != nil {
-		t.Fatal(err)
+	var got []string
+	for i := 0; i < 8; i++ {
+		res, err = m.ReadAvailable()
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(got, messages(res.Events)...)
+		if contains(got, "after-rename") && contains(got, "new-file") {
+			return
+		}
 	}
-	got := messages(res.Events)
-	if !contains(got, "after-rename") || !contains(got, "new-file") {
-		t.Fatalf("rotation lost records: %v", got)
-	}
+	t.Fatalf("rotation lost records: %v", got)
 }
 
 func TestCopyTruncate(t *testing.T) {

@@ -1,6 +1,6 @@
 # ADR 0001: Go for the agent
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-19
 
 ## Context

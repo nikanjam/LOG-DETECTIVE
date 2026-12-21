@@ -55,6 +55,28 @@ func (n *Native) SeekCursor(cursor string) error {
 	return nil
 }
 
+func (n *Native) SeekTail() error {
+	if r := C.sd_journal_seek_tail(n.j); r < 0 {
+		return fmt.Errorf("sd_journal_seek_tail: %d", int(r))
+	}
+	// seek_tail positions after the newest entry. previous() lands on that
+	// entry so a later next() observes entries written afterwards.
+	if r := C.sd_journal_previous(n.j); r < 0 {
+		return fmt.Errorf("sd_journal_previous: %d", int(r))
+	}
+	return nil
+}
+
+func (n *Native) TestCursor(cursor string) (bool, error) {
+	c := C.CString(cursor)
+	defer C.free(unsafe.Pointer(c))
+	r := C.sd_journal_test_cursor(n.j, c)
+	if r < 0 {
+		return false, fmt.Errorf("sd_journal_test_cursor: %d", int(r))
+	}
+	return r > 0, nil
+}
+
 func (n *Native) Next() (bool, error) {
 	r := C.sd_journal_next(n.j)
 	if r < 0 {
@@ -70,6 +92,11 @@ func (n *Native) Current() (Entry, error) {
 	}
 	defer C.free(unsafe.Pointer(cursor))
 	msg := field(n.j, "MESSAGE")
+	var usec C.uint64_t
+	realtime := time.Time{}
+	if r := C.sd_journal_get_realtime_usec(n.j, &usec); r >= 0 {
+		realtime = time.Unix(0, int64(usec)*1000).UTC()
+	}
 	return Entry{
 		Cursor:    C.GoString(cursor),
 		Message:   trimField(msg, "MESSAGE"),
@@ -77,7 +104,7 @@ func (n *Native) Current() (Entry, error) {
 		Transport: trimField(field(n.j, "_TRANSPORT"), "_TRANSPORT"),
 		Unit:      trimField(field(n.j, "_SYSTEMD_UNIT"), "_SYSTEMD_UNIT"),
 		Priority:  trimField(field(n.j, "PRIORITY"), "PRIORITY"),
-		Realtime:  time.Now().UTC(),
+		Realtime:  realtime,
 	}, nil
 }
 

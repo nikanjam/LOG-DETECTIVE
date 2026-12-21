@@ -22,7 +22,22 @@ jobs:
         run: go test ./...
       - name: Race
         run: go test -race ./...
-      - name: Build amd64
+      - name: Reliability
+        run: go test ./test/reliability ./test/integration -count=1
+      - name: Soak outage
+        run: LOGDETECTIVE_SOAK=1 go test ./test/reliability -run TestNetworkOutageBuffersThenDelivers -count=1 -timeout 20m
+      - name: Non-CGO tests
+        run: CGO_ENABLED=0 go test ./...
+      - name: Build amd64 CGO
         run: CGO_ENABLED=1 GOOS=linux GOARCH=amd64 go build -o /tmp/logdetective-agent ./cmd/logdetective-agent
+      - name: Build amd64 without journal CGO
+        run: CGO_ENABLED=0 GOOS=linux GOARCH=amd64 go build -o /tmp/logdetective-agent-amd64-nocgo ./cmd/logdetective-agent
       - name: Build arm64 without journal CGO
         run: CGO_ENABLED=0 GOOS=linux GOARCH=arm64 go build -o /tmp/logdetective-agent-arm64 ./cmd/logdetective-agent
+      - name: Benchmark
+        run: go test ./test/load -bench=. -benchmem -count=1 | tee /tmp/benchmark.txt
+      - name: Upload benchmark
+        uses: actions/upload-artifact@v4
+        with:
+          name: benchmark
+          path: /tmp/benchmark.txt

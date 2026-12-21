@@ -1,6 +1,6 @@
 # ADR 0006: Segmented local buffer with SQLite catalog
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-19
 
 ## Context

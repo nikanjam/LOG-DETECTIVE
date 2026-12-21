@@ -1,6 +1,6 @@
 # ADR 0007: At-least-once delivery
 
-Status: Proposed  
+Status: Accepted  
 Date: 2026-12-19
 
 ## Context

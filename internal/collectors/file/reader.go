@@ -2,12 +2,15 @@ package file
 
 import (
 	"errors"
+	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"time"
 
 	"github.com/nikanjam/LOG-DETECTIVE/internal/fileid"
 	"github.com/nikanjam/LOG-DETECTIVE/internal/framing"
+	"github.com/nikanjam/LOG-DETECTIVE/internal/paths"
 	"github.com/nikanjam/LOG-DETECTIVE/internal/protocol"
 	"github.com/nikanjam/LOG-DETECTIVE/internal/redaction"
 	"github.com/nikanjam/LOG-DETECTIVE/internal/state"
@@ -18,9 +21,11 @@ type Options struct {
 	ReadBufferBytes      int
 	MaxReadBytesPerCycle int
 	TailFromEndMinBytes  int64
+	MaxGenerations       int
 	Hostname             string
 	BootID               string
 	AgentID              string
+	AllowRoots           []string
 }
 
 type Source struct {
@@ -30,38 +35,50 @@ type Source struct {
 	ParserHint string
 }
 
+// Reader tails one file generation. Rotation across generations is owned by Manager.
 type Reader struct {
-	opts      Options
-	src       Source
-	file      *os.File
-	id        fileid.Identity
-	offset    int64
-	gen       int64
-	framer    *framing.Framer
-	redactor  *redaction.Redactor
-	status    string
-	detail    string
-	bootstrap string
+	opts       Options
+	src        Source
+	file       *os.File
+	id         fileid.Identity
+	offset     int64
+	gen        int64
+	framer     *framing.Framer
+	redactor   *redaction.Redactor
+	status     string
+	detail     string
+	bootstrap  string
+	draining   bool
+	idleEOF    int
+	openPath   string
+	lastReadAt time.Time
 }
 
 type ReadResult struct {
-	Events     []protocol.Event
-	Checkpoint state.Checkpoint
-	Status     string
-	Detail     string
-	Rotated    bool
-	Truncated  bool
-	Gap        bool
+	Events      []protocol.Event
+	Checkpoint  state.Checkpoint
+	Checkpoints []state.Checkpoint
+	Closed      []int64
+	Status      string
+	Detail      string
+	Rotated     bool
+	Truncated   bool
+	Gap         bool
+	Operational []protocol.Event
 }
 
 func NewReader(src Source, opts Options) *Reader {
+	if opts.MaxGenerations < 2 {
+		opts.MaxGenerations = 8
+	}
 	return &Reader{
 		opts:     opts,
 		src:      src,
 		gen:      1,
 		framer:   framing.New(opts.MaxRecordBytes),
 		redactor: redaction.New(),
-		status:   "idle",
+		status:   "discovered",
+		openPath: src.Path,
 	}
 }
 
@@ -80,44 +97,70 @@ func (r *Reader) Restore(cp state.Checkpoint) {
 	}
 	r.offset = cp.Offset
 	r.bootstrap = cp.Bootstrap
+	r.draining = cp.State == "draining"
+	if cp.Path != "" {
+		r.openPath = cp.Path
+	}
 	r.id = fileid.Identity{Path: cp.Path, Device: cp.Device, Inode: cp.Inode, Fingerprint: cp.Fingerprint}
+	if r.draining {
+		r.status = "draining"
+	}
+}
+
+func (r *Reader) Generation() int64 { return r.gen }
+func (r *Reader) Status() string    { return r.status }
+func (r *Reader) Detail() string    { return r.detail }
+func (r *Reader) Identity() fileid.Identity {
+	return r.id
+}
+func (r *Reader) LastReadAt() time.Time { return r.lastReadAt }
+
+func (r *Reader) MarkDraining() {
+	r.draining = true
+	r.status = "draining"
+	r.detail = "generation draining"
 }
 
 func (r *Reader) ReadAvailable() (ReadResult, error) {
 	if err := r.ensureOpen(); err != nil {
 		return ReadResult{Status: r.status, Detail: r.detail}, err
 	}
-	rotated, truncated, gap, drained, err := r.reconcileIdentity()
+	rotated, truncated, gap, err := r.reconcileIdentity()
 	if err != nil {
-		return ReadResult{Events: drained, Status: r.status, Detail: err.Error(), Rotated: rotated, Truncated: truncated, Gap: gap}, err
+		return ReadResult{Status: r.status, Detail: r.detail, Rotated: rotated, Truncated: truncated, Gap: gap}, err
 	}
-	events, err := r.readChunk()
-	if err != nil {
-		return ReadResult{Events: append(drained, events...), Status: "error", Detail: err.Error()}, err
-	}
-	return ReadResult{
-		Events:     append(drained, events...),
+	events, err := r.readLimit(r.opts.MaxReadBytesPerCycle)
+	res := ReadResult{
+		Events:     events,
 		Checkpoint: r.checkpoint(),
 		Status:     r.status,
 		Detail:     r.detail,
 		Rotated:    rotated,
 		Truncated:  truncated,
 		Gap:        gap,
-	}, nil
+	}
+	if err != nil {
+		res.Status = "error"
+		res.Detail = err.Error()
+		return res, err
+	}
+	return res, nil
 }
 
 func (r *Reader) Drain() (ReadResult, error) {
 	var all []protocol.Event
+	var last ReadResult
 	for {
 		res, err := r.ReadAvailable()
-		if err != nil {
-			res.Events = append(all, res.Events...)
-			return res, err
-		}
+		last = res
 		all = append(all, res.Events...)
+		if err != nil {
+			last.Events = all
+			return last, err
+		}
 		if len(res.Events) == 0 {
-			res.Events = all
-			return res, nil
+			last.Events = all
+			return last, nil
 		}
 	}
 }
@@ -126,7 +169,11 @@ func (r *Reader) ensureOpen() error {
 	if r.file != nil {
 		return nil
 	}
-	f, err := os.Open(r.src.Path)
+	path := r.openPath
+	if path == "" {
+		path = r.src.Path
+	}
+	f, err := r.openGeneration(path)
 	if err != nil {
 		if errors.Is(err, os.ErrPermission) {
 			r.status = "permission_denied"
@@ -138,19 +185,24 @@ func (r *Reader) ensureOpen() error {
 		r.detail = err.Error()
 		return err
 	}
-	id, err := fileid.FromFile(r.src.Path, f)
+	id, err := fileid.FromFile(r.openPath, f)
 	if err != nil {
 		_ = f.Close()
 		return err
 	}
-	if r.id.Inode != 0 && !fileid.SameFile(r.id, id) {
+	if r.draining && r.id.Inode != 0 && !fileid.SameFile(r.id, id) {
+		_ = f.Close()
+		r.status = "missing"
+		r.detail = "draining generation inode is no longer available"
+		return os.ErrNotExist
+	}
+	if r.id.Inode != 0 && !fileid.SameFile(r.id, id) && !r.draining {
 		r.gen++
 		r.offset = 0
 		r.framer.Reset()
+		r.bootstrap = "beginning"
 	}
 	if r.id.Inode != 0 && fileid.SameFile(r.id, id) && r.id.Fingerprint != "" && id.Fingerprint != "" && r.id.Fingerprint != id.Fingerprint && id.Size < r.offset {
-		// Same inode number with a different first line and a size below the
-		// saved offset is treated as reuse or rewrite.
 		r.gen++
 		r.offset = 0
 		r.framer.Reset()
@@ -169,89 +221,138 @@ func (r *Reader) ensureOpen() error {
 	}
 	r.file = f
 	r.id = id
-	r.status = "active"
+	if r.draining {
+		r.status = "draining"
+	} else {
+		r.status = "active"
+	}
 	r.detail = ""
 	return nil
 }
 
-func (r *Reader) reconcileIdentity() (bool, bool, bool, []protocol.Event, error) {
+func (r *Reader) open(path string) (*os.File, error) {
+	if len(r.opts.AllowRoots) > 0 {
+		return paths.OpenAllowed(path, r.opts.AllowRoots)
+	}
+	return os.Open(path)
+}
+
+func (r *Reader) openGeneration(path string) (*os.File, error) {
+	f, err := r.open(path)
+	if err == nil && r.draining && r.id.Inode != 0 {
+		id, idErr := fileid.FromFile(path, f)
+		if idErr == nil && fileid.SameFile(r.id, id) {
+			r.openPath = path
+			return f, nil
+		}
+		_ = f.Close()
+		err = os.ErrNotExist
+	}
+	if err == nil {
+		r.openPath = path
+		return f, nil
+	}
+	if r.draining && r.id.Inode != 0 {
+		if found, findErr := findInode(r.src.Path, r.id); findErr == nil {
+			opened, openErr := r.open(found)
+			if openErr == nil {
+				r.openPath = found
+				return opened, nil
+			}
+		}
+	}
+	return nil, err
+}
+
+func (r *Reader) reconcileIdentity() (bool, bool, bool, error) {
+	if r.file == nil {
+		return false, false, false, nil
+	}
+	if r.draining {
+		return false, false, false, nil
+	}
 	pathID, err := fileid.Stat(r.src.Path)
 	if err != nil {
 		if os.IsNotExist(err) {
-			// Keep the open descriptor so a renamed or unlinked inode can be drained.
+			r.rememberOpenPath()
 			r.status = "draining"
 			r.detail = "path missing; draining open descriptor"
-			return true, false, false, nil, nil
+			r.draining = true
+			return true, false, false, nil
 		}
 		if errors.Is(err, os.ErrPermission) {
 			r.status = "permission_denied"
 			r.detail = err.Error()
-			return false, false, false, nil, err
+			return false, false, false, err
 		}
-		return false, false, false, nil, err
+		return false, false, false, err
 	}
-	if r.file != nil && !fileid.SameFile(r.id, pathID) {
-		drained, err := r.readChunk()
-		if err != nil && !errors.Is(err, io.EOF) {
-			return true, false, false, drained, err
-		}
-		_ = r.Close()
-		r.gen++
-		r.offset = 0
-		r.bootstrap = "beginning"
-		r.framer.Reset()
-		r.id = fileid.Identity{}
-		return true, false, false, drained, r.ensureOpen()
+	if !fileid.SameFile(r.id, pathID) {
+		r.rememberOpenPath()
+		r.status = "draining"
+		r.detail = "path now names a different inode"
+		return true, false, false, nil
 	}
 	if pathID.Size < r.offset {
 		r.gen++
 		r.offset = 0
 		r.framer.Reset()
-		if r.file != nil {
-			if _, err := r.file.Seek(0, io.SeekStart); err != nil {
-				return false, true, false, nil, err
-			}
+		if _, err := r.file.Seek(0, io.SeekStart); err != nil {
+			return false, true, false, err
 		}
 		r.id = pathID
 		r.status = "active"
 		r.detail = "source truncated"
-		return false, true, false, nil, nil
+		return false, true, false, nil
 	}
 	if r.id.Fingerprint != "" && pathID.Fingerprint != "" && r.id.Fingerprint != pathID.Fingerprint && pathID.Size < r.offset {
 		r.gen++
 		r.offset = 0
 		r.framer.Reset()
-		if r.file != nil {
-			if _, err := r.file.Seek(0, io.SeekStart); err != nil {
-				return false, false, true, nil, err
-			}
+		if _, err := r.file.Seek(0, io.SeekStart); err != nil {
+			return false, false, true, err
 		}
 		r.id = pathID
-		return false, false, true, nil, nil
+		return false, false, true, nil
 	}
 	r.id.Size = pathID.Size
-	return false, false, false, nil, nil
+	return false, false, false, nil
 }
 
-func (r *Reader) readChunk() ([]protocol.Event, error) {
+func (r *Reader) readLimit(limit int) ([]protocol.Event, error) {
 	if r.file == nil {
 		return nil, nil
 	}
-	buf := make([]byte, r.opts.ReadBufferBytes)
+	if limit <= 0 {
+		limit = r.opts.ReadBufferBytes
+	}
+	bufSize := r.opts.ReadBufferBytes
+	if bufSize <= 0 {
+		bufSize = 4096
+	}
+	buf := make([]byte, bufSize)
 	var events []protocol.Event
 	readTotal := 0
-	for readTotal < r.opts.MaxReadBytesPerCycle {
-		n, err := r.file.Read(buf)
+	for readTotal < limit {
+		want := buf
+		remain := limit - readTotal
+		if remain < len(buf) {
+			want = buf[:remain]
+		}
+		n, err := r.file.Read(want)
 		if n > 0 {
 			start := r.offset
-			records := r.framer.Push(buf[:n], start)
+			records := r.framer.Push(want[:n], start)
 			r.offset += int64(n)
 			readTotal += n
+			r.lastReadAt = time.Now().UTC()
+			r.idleEOF = 0
 			for _, rec := range records {
 				events = append(events, r.eventFromRecord(rec))
 			}
 		}
 		if errors.Is(err, io.EOF) {
+			r.idleEOF++
 			break
 		}
 		if err != nil {
@@ -261,16 +362,38 @@ func (r *Reader) readChunk() ([]protocol.Event, error) {
 			break
 		}
 	}
-	if len(events) > 0 {
+	if len(events) > 0 && !r.draining {
 		r.status = "active"
 	}
 	return events, nil
+}
+
+func (r *Reader) fullyDrained() bool {
+	if r.file == nil {
+		return false
+	}
+	info, err := r.file.Stat()
+	if err != nil {
+		return false
+	}
+	atEnd := r.offset >= info.Size()
+	if !atEnd {
+		return false
+	}
+	if r.framer.IncompleteBytes() == 0 {
+		return true
+	}
+	// The writer can no longer append through the original path. After two EOF
+	// observations with no growth, the trailing fragment is unrecoverable as a
+	// complete record and the generation may close.
+	return r.idleEOF >= 3
 }
 
 func (r *Reader) eventFromRecord(rec framing.Record) protocol.Event {
 	raw := string(rec.Bytes)
 	redacted, changed := r.redactor.Apply(raw)
 	pos := itoa(rec.Start)
+	now := time.Now().UTC()
 	return protocol.Event{
 		EventID:          protocol.EventID(r.opts.AgentID, r.src.ID, r.gen, pos, redacted),
 		SchemaVersion:    protocol.SchemaVersion,
@@ -281,7 +404,8 @@ func (r *Reader) eventFromRecord(rec framing.Record) protocol.Event {
 		BootID:           r.opts.BootID,
 		Service:          r.src.Service,
 		SourceType:       "file",
-		ObservedAt:       time.Now().UTC(),
+		Timestamp:        now,
+		ObservedAt:       now,
 		Message:          redacted,
 		RawMessage:       redacted,
 		FilePath:         r.src.Path,
@@ -296,21 +420,71 @@ func (r *Reader) eventFromRecord(rec framing.Record) protocol.Event {
 }
 
 func (r *Reader) checkpoint() state.Checkpoint {
-	// Offset stored is the next unread byte, including a trailing partial line.
-	// The partial line is not emitted, and restart rereads from the last complete
-	// record by subtracting the in-memory partial length from the file offset.
-	committed := r.offset - int64(r.framer.PartialLen())
+	committed := r.offset - r.framer.IncompleteBytes()
+	stateName := "active"
+	if r.draining {
+		stateName = "draining"
+	}
+	path := r.openPath
+	if path == "" {
+		path = r.src.Path
+	}
 	return state.Checkpoint{
 		SourceID:     r.src.ID,
 		Generation:   r.gen,
-		Path:         r.src.Path,
+		Path:         path,
 		Device:       r.id.Device,
 		Inode:        r.id.Inode,
 		Fingerprint:  r.id.Fingerprint,
 		Offset:       committed,
 		PartialBytes: r.framer.PartialLen(),
 		Bootstrap:    r.bootstrap,
+		State:        stateName,
 	}
+}
+
+func (r *Reader) rememberOpenPath() {
+	if r.file == nil {
+		return
+	}
+	target, err := os.Readlink(fmt.Sprintf("/proc/self/fd/%d", r.file.Fd()))
+	if err != nil {
+		return
+	}
+	target = trimDeleted(target)
+	if filepath.IsAbs(target) {
+		r.openPath = target
+	}
+}
+
+func trimDeleted(path string) string {
+	const suffix = " (deleted)"
+	if len(path) > len(suffix) && path[len(path)-len(suffix):] == suffix {
+		return path[:len(path)-len(suffix)]
+	}
+	return path
+}
+
+func findInode(hint string, id fileid.Identity) (string, error) {
+	dir := filepath.Dir(hint)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return "", err
+	}
+	for _, entry := range entries {
+		if entry.IsDir() {
+			continue
+		}
+		candidate := filepath.Join(dir, entry.Name())
+		got, err := fileid.Stat(candidate)
+		if err != nil {
+			continue
+		}
+		if fileid.SameFile(got, id) {
+			return candidate, nil
+		}
+	}
+	return "", os.ErrNotExist
 }
 
 func itoa(v int64) string {
